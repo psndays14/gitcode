@@ -60,6 +60,7 @@ use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::models::AdditionalPermissions;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::format_allow_prefixes;
 use codex_protocol::openai_models::ModelInfo;
@@ -2197,6 +2198,7 @@ impl Session {
         reason: Option<String>,
         network_approval_context: Option<NetworkApprovalContext>,
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
+        additional_permissions: Option<AdditionalPermissions>,
     ) -> ReviewDecision {
         //  command-level approvals use `call_id`.
         // `approval_id` is only present for subcommand callbacks (execve intercept)
@@ -2227,6 +2229,7 @@ impl Session {
             reason,
             network_approval_context,
             proposed_execpolicy_amendment,
+            additional_permissions,
             parsed_cmd,
         });
         self.send_event(turn_context, event).await;
@@ -2571,6 +2574,7 @@ impl Session {
                 turn_context.approval_policy,
                 self.services.exec_policy.current().as_ref(),
                 &turn_context.cwd,
+                turn_context.features.enabled(Feature::RequestPermission),
             )
             .into(),
         );
@@ -8459,5 +8463,61 @@ mod tests {
         );
 
         pretty_assertions::assert_eq!(output, expected);
+    }
+
+    #[tokio::test]
+    async fn unified_exec_releases_process_id_when_additional_permissions_invalid() {
+        use crate::features::Feature;
+        use crate::protocol::AskForApproval;
+        use crate::sandboxing::SandboxPermissions;
+        use crate::turn_diff_tracker::TurnDiffTracker;
+        use codex_protocol::models::AdditionalPermissions;
+        use std::path::PathBuf;
+
+        let (mut session, mut turn_context_raw) = make_session_and_context().await;
+        session.features.enable(Feature::RequestPermission);
+        turn_context_raw.approval_policy = AskForApproval::OnRequest;
+        let session = Arc::new(session);
+        let turn_context = Arc::new(turn_context_raw);
+        let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
+
+        let handler = UnifiedExecHandler;
+        let resp = handler
+            .handle(ToolInvocation {
+                session: Arc::clone(&session),
+                turn: Arc::clone(&turn_context),
+                tracker,
+                call_id: "exec-call".to_string(),
+                tool_name: "exec_command".to_string(),
+                payload: ToolPayload::Function {
+                    arguments: serde_json::json!({
+                        "cmd": "echo hi",
+                        "sandbox_permissions": SandboxPermissions::WithAdditionalPermissions,
+                        "additional_permissions": AdditionalPermissions {
+                            fs_read: vec![],
+                            fs_write: vec![PathBuf::from("")],
+                        },
+                    })
+                    .to_string(),
+                },
+            })
+            .await;
+
+        let Err(FunctionCallError::RespondToModel(output)) = resp else {
+            panic!("expected error result");
+        };
+        assert!(output.contains("fs_write contains an empty path"));
+
+        let next_process_id = session
+            .services
+            .unified_exec_manager
+            .allocate_process_id()
+            .await;
+        pretty_assertions::assert_eq!(next_process_id, "1000");
+        session
+            .services
+            .unified_exec_manager
+            .release_process_id(&next_process_id)
+            .await;
     }
 }
