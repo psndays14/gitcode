@@ -60,6 +60,7 @@ use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::mcp::RequestId as ProtocolRequestId;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::format_allow_prefixes;
 use codex_protocol::openai_models::ModelInfo;
@@ -78,6 +79,7 @@ use codex_protocol::protocol::TurnContextNetworkItem;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::OAuthCredentialsStoreMode;
 use futures::future::BoxFuture;
@@ -147,9 +149,11 @@ use crate::instructions::UserInstructions;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::auth::compute_auth_statuses;
 use crate::mcp::effective_mcp_servers;
+use crate::mcp::is_apps_mcp_gateway_elicitation_flow_active;
 use crate::mcp::maybe_prompt_and_install_mcp_dependencies;
 use crate::mcp::with_codex_apps_mcp;
 use crate::mcp_connection_manager::McpConnectionManager;
+use crate::mcp_connection_manager::McpInitializeOptions;
 use crate::mcp_connection_manager::filter_codex_apps_mcp_tools_only;
 use crate::mcp_connection_manager::filter_mcp_tools_by_name;
 use crate::mcp_connection_manager::filter_non_codex_apps_mcp_tools_only;
@@ -229,6 +233,8 @@ use crate::tasks::SessionTaskContext;
 use crate::tools::ToolRouter;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::handlers::SEARCH_TOOL_BM25_TOOL_NAME;
+use crate::tools::handlers::build_mcp_elicitation_request_user_input_args;
+use crate::tools::handlers::build_mcp_elicitation_response_from_user_input;
 use crate::tools::js_repl::JsReplHandle;
 use crate::tools::network_approval::NetworkApprovalService;
 use crate::tools::network_approval::build_blocked_request_observer;
@@ -915,6 +921,35 @@ impl Session {
         });
     }
 
+    fn start_mcp_event_forwarder(self: &Arc<Self>, rx_event: Receiver<Event>) {
+        let weak_sess = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Ok(event) = rx_event.recv().await {
+                let Some(sess) = weak_sess.upgrade() else {
+                    break;
+                };
+                if let EventMsg::ElicitationRequest(elicitation) = &event.msg
+                    && is_apps_mcp_gateway_elicitation_flow_active(
+                        &sess.features,
+                        &elicitation.server_name,
+                    )
+                {
+                    let prompt_sess = Arc::clone(&sess);
+                    let prompt_event = elicitation.clone();
+                    tokio::spawn(async move {
+                        prompt_sess
+                            .prompt_codex_apps_elicitation_via_request_user_input(prompt_event)
+                            .await;
+                    });
+                    continue;
+                }
+                if let Err(e) = sess.tx_event.send(event).await {
+                    debug!("dropping event because channel is closed: {e}");
+                }
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_turn_context(
         auth_manager: Option<Arc<AuthManager>>,
@@ -1329,6 +1364,7 @@ impl Session {
             config.js_repl_node_path.clone(),
             config.js_repl_node_module_dirs.clone(),
         ));
+        let (tx_mcp_event, rx_mcp_event) = async_channel::unbounded();
 
         let prewarm_model_info = models_manager
             .get_model_info(session_configuration.collaboration_mode.model(), &config)
@@ -1352,6 +1388,7 @@ impl Session {
             js_repl,
             next_internal_sub_id: AtomicU64::new(0),
         });
+        sess.start_mcp_event_forwarder(rx_mcp_event);
         if let Some(network_policy_decider_session) = network_policy_decider_session {
             let mut guard = network_policy_decider_session.write().await;
             *guard = Arc::downgrade(&sess);
@@ -1411,9 +1448,12 @@ impl Session {
                 &mcp_servers,
                 config.mcp_oauth_credentials_store_mode,
                 auth_statuses.clone(),
-                tx_event.clone(),
+                tx_mcp_event.clone(),
                 cancel_token,
-                sandbox_state,
+                McpInitializeOptions {
+                    mcp_elicitations_enabled: config.features.enabled(Feature::AppsMcpGateway),
+                    initial_sandbox_state: sandbox_state,
+                },
             )
             .await;
         if !required_mcp_servers.is_empty() {
@@ -2079,6 +2119,47 @@ impl Session {
         self.flush_rollout().await;
         if let Err(e) = self.tx_event.send(event).await {
             debug!("dropping event because channel is closed: {e}");
+        }
+    }
+
+    async fn prompt_codex_apps_elicitation_via_request_user_input(
+        &self,
+        elicitation: codex_protocol::approvals::ElicitationRequestEvent,
+    ) {
+        let response = if let Some((turn_context, cancellation_token)) =
+            self.active_turn_context_and_cancellation_token().await
+        {
+            let args = build_mcp_elicitation_request_user_input_args(&elicitation);
+            let call_id = format!("mcp_elicitation_request_{}", turn_context.sub_id);
+            let turn_sub_id = turn_context.sub_id.clone();
+            let user_input = tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => {
+                    let empty = RequestUserInputResponse {
+                        answers: HashMap::new(),
+                    };
+                    self.notify_user_input_response(&turn_sub_id, empty).await;
+                    None
+                }
+                response = self.request_user_input(turn_context.as_ref(), call_id, args) => response,
+            };
+            build_mcp_elicitation_response_from_user_input(user_input, &elicitation)
+        } else {
+            ElicitationResponse {
+                action: ElicitationAction::Cancel,
+                content: None,
+            }
+        };
+
+        let request_id = protocol_request_id_to_rmcp(&elicitation.id);
+        if let Err(err) = self
+            .resolve_elicitation(elicitation.server_name, request_id, response)
+            .await
+        {
+            warn!(
+                error = %err,
+                "failed to resolve codex_apps MCP elicitation request"
+            );
         }
     }
 
@@ -3039,7 +3120,10 @@ impl Session {
                 auth_statuses,
                 self.get_tx_event(),
                 cancel_token,
-                sandbox_state,
+                McpInitializeOptions {
+                    mcp_elicitations_enabled: config.features.enabled(Feature::AppsMcpGateway),
+                    initial_sandbox_state: sandbox_state,
+                },
             )
             .await;
 
@@ -3116,6 +3200,15 @@ impl Session {
             .lock()
             .await
             .cancel();
+    }
+}
+
+fn protocol_request_id_to_rmcp(request_id: &ProtocolRequestId) -> RequestId {
+    match request_id {
+        ProtocolRequestId::String(value) => {
+            rmcp::model::NumberOrString::String(Arc::from(value.as_str()))
+        }
+        ProtocolRequestId::Integer(value) => rmcp::model::NumberOrString::Number(*value),
     }
 }
 

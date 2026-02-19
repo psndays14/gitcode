@@ -23,12 +23,18 @@ use crate::config::types::AppsConfigToml;
 use crate::features::Feature;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::auth::compute_auth_statuses;
+use crate::mcp::is_apps_mcp_gateway_elicitation_flow_active;
 use crate::mcp::with_codex_apps_mcp;
 use crate::mcp_connection_manager::DEFAULT_STARTUP_TIMEOUT;
 use crate::mcp_connection_manager::McpConnectionManager;
+use crate::mcp_connection_manager::McpInitializeOptions;
 use crate::token_data::TokenData;
 
 pub const CONNECTORS_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+fn codex_apps_mcp_elicitations_enabled(config: &Config) -> bool {
+    is_apps_mcp_gateway_elicitation_flow_active(&config.features, CODEX_APPS_MCP_SERVER_NAME)
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct AccessibleConnectorsCacheKey {
@@ -110,7 +116,10 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_options(
             auth_status_entries,
             tx_event,
             cancel_token.clone(),
-            sandbox_state,
+            McpInitializeOptions {
+                mcp_elicitations_enabled: codex_apps_mcp_elicitations_enabled(config),
+                initial_sandbox_state: sandbox_state,
+            },
         )
         .await;
 
@@ -371,4 +380,22 @@ pub fn connector_name_slug(name: &str) -> String {
 
 fn format_connector_label(name: &str, _id: &str) -> String {
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_apps_mcp_elicitations_disabled_when_apps_mcp_gateway_disabled() {
+        let config = crate::config::test_config();
+        assert!(!codex_apps_mcp_elicitations_enabled(&config));
+    }
+
+    #[test]
+    fn codex_apps_mcp_elicitations_enabled_when_apps_mcp_gateway_enabled() {
+        let mut config = crate::config::test_config();
+        config.features.enable(Feature::AppsMcpGateway);
+        assert!(codex_apps_mcp_elicitations_enabled(&config));
+    }
 }

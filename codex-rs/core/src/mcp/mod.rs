@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod elicitation_form;
 mod skill_dependencies;
 pub(crate) use skill_dependencies::maybe_prompt_and_install_mcp_dependencies;
 
@@ -22,16 +23,29 @@ use crate::config::Config;
 use crate::config::types::McpServerConfig;
 use crate::config::types::McpServerTransportConfig;
 use crate::features::Feature;
+use crate::features::Features;
 use crate::mcp::auth::compute_auth_statuses;
 use crate::mcp_connection_manager::McpConnectionManager;
+use crate::mcp_connection_manager::McpInitializeOptions;
 use crate::mcp_connection_manager::SandboxState;
 
 const MCP_TOOL_NAME_PREFIX: &str = "mcp";
 const MCP_TOOL_NAME_DELIMITER: &str = "__";
 pub(crate) const CODEX_APPS_MCP_SERVER_NAME: &str = "codex_apps";
 const CODEX_CONNECTORS_TOKEN_ENV_VAR: &str = "CODEX_CONNECTORS_TOKEN";
-const OPENAI_CONNECTORS_MCP_BASE_URL: &str = "https://api.openai.com";
-const OPENAI_CONNECTORS_MCP_PATH: &str = "/v1/connectors/mcp/";
+
+// Prod URL
+const OPENAI_CONNECTORS_MCP_URL: &str = "https://api.openai.com/v1/connectors/gateways/flat/";
+
+// For debugging with forced elicitation
+//const OPENAI_CONNECTORS_MCP_URL: &str = "https://api.openai.com/v1/connectors/gateways/flat/?debug_elicitation=REQUIRE_APPROVAL";
+
+pub(crate) fn is_apps_mcp_gateway_elicitation_flow_active(
+    features: &Features,
+    server_name: &str,
+) -> bool {
+    features.enabled(Feature::AppsMcpGateway) && server_name == CODEX_APPS_MCP_SERVER_NAME
+}
 
 // Legacy vs new MCP gateway
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +109,7 @@ fn normalize_codex_apps_base_url(base_url: &str) -> String {
 
 fn codex_apps_mcp_url_for_gateway(base_url: &str, gateway: CodexAppsMcpGateway) -> String {
     if gateway == CodexAppsMcpGateway::MCPGateway {
-        return format!("{OPENAI_CONNECTORS_MCP_BASE_URL}{OPENAI_CONNECTORS_MCP_PATH}");
+        return OPENAI_CONNECTORS_MCP_URL.to_string();
     }
 
     let base_url = normalize_codex_apps_base_url(base_url);
@@ -211,7 +225,10 @@ pub async fn collect_mcp_snapshot(config: &Config) -> McpListToolsResponseEvent 
             auth_status_entries.clone(),
             tx_event,
             cancel_token.clone(),
-            sandbox_state,
+            McpInitializeOptions {
+                mcp_elicitations_enabled: config.features.enabled(Feature::AppsMcpGateway),
+                initial_sandbox_state: sandbox_state,
+            },
         )
         .await;
 
@@ -453,35 +470,33 @@ mod tests {
 
     #[test]
     fn codex_apps_mcp_url_for_gateway_uses_openai_connectors_gateway() {
-        let expected_url = format!("{OPENAI_CONNECTORS_MCP_BASE_URL}{OPENAI_CONNECTORS_MCP_PATH}");
-
         assert_eq!(
             codex_apps_mcp_url_for_gateway(
                 "https://chatgpt.com/backend-api",
                 CodexAppsMcpGateway::MCPGateway
             ),
-            expected_url.as_str()
+            OPENAI_CONNECTORS_MCP_URL
         );
         assert_eq!(
             codex_apps_mcp_url_for_gateway(
                 "https://chat.openai.com",
                 CodexAppsMcpGateway::MCPGateway
             ),
-            expected_url.as_str()
+            OPENAI_CONNECTORS_MCP_URL
         );
         assert_eq!(
             codex_apps_mcp_url_for_gateway(
                 "http://localhost:8080/api/codex",
                 CodexAppsMcpGateway::MCPGateway
             ),
-            expected_url.as_str()
+            OPENAI_CONNECTORS_MCP_URL
         );
         assert_eq!(
             codex_apps_mcp_url_for_gateway(
                 "http://localhost:8080",
                 CodexAppsMcpGateway::MCPGateway
             ),
-            expected_url.as_str()
+            OPENAI_CONNECTORS_MCP_URL
         );
     }
 
@@ -502,10 +517,7 @@ mod tests {
         config.chatgpt_base_url = "https://chatgpt.com".to_string();
         config.features.enable(Feature::AppsMcpGateway);
 
-        assert_eq!(
-            codex_apps_mcp_url(&config),
-            format!("{OPENAI_CONNECTORS_MCP_BASE_URL}{OPENAI_CONNECTORS_MCP_PATH}")
-        );
+        assert_eq!(codex_apps_mcp_url(&config), OPENAI_CONNECTORS_MCP_URL);
     }
 
     #[test]
@@ -539,7 +551,6 @@ mod tests {
             _ => panic!("expected streamable http transport for codex apps"),
         };
 
-        let expected_url = format!("{OPENAI_CONNECTORS_MCP_BASE_URL}{OPENAI_CONNECTORS_MCP_PATH}");
-        assert_eq!(url, &expected_url);
+        assert_eq!(url, OPENAI_CONNECTORS_MCP_URL);
     }
 }
